@@ -4,6 +4,7 @@
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <title>Homestead — Property Manager</title>
+<script src="https://apis.google.com/js/api.js"></script>
 <style>
   /* ===== APPLE DESIGN SYSTEM ===== */
   :root {
@@ -471,6 +472,80 @@
     .main-content { padding: 16px; }
     .tax-summary { grid-template-columns: 1fr 1fr; }
   }
+  /* === GOOGLE DRIVE SYNC === */
+  .sync-bar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 0 10px;
+    border-left: 1px solid var(--separator);
+    margin-left: 4px;
+  }
+  .sync-status {
+    display: flex; align-items: center; gap: 5px;
+    font-size: 12px; font-weight: 600; color: var(--label3);
+    white-space: nowrap;
+  }
+  .sync-dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--label4); flex-shrink: 0;
+    transition: background 0.3s;
+  }
+  .sync-dot.synced  { background: var(--green); }
+  .sync-dot.syncing { background: var(--orange); animation: pulse 1s infinite; }
+  .sync-dot.error   { background: var(--red); }
+  .sync-dot.connected { background: var(--blue); }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
+  .btn-sync {
+    background: var(--fill2); color: var(--label2);
+    border: none; border-radius: 8px;
+    padding: 5px 11px; font-size: 12px; font-weight: 600;
+    font-family: inherit; cursor: pointer; transition: background 0.12s;
+    white-space: nowrap;
+  }
+  .btn-sync:hover { background: var(--fill1); }
+  .btn-sync.gdrive-connected { background: var(--blue-bg); color: var(--blue); }
+  .gdrive-setup {
+    position: fixed; inset: 0;
+    background: rgba(0,0,0,0.4);
+    backdrop-filter: blur(8px);
+    z-index: 300;
+    display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  .gdrive-setup-card {
+    background: white; border-radius: 20px;
+    padding: 32px 28px; max-width: 480px; width: 100%;
+    box-shadow: var(--shadow-lg);
+  }
+  .gdrive-setup-title { font-size: 20px; font-weight: 700; letter-spacing: -0.3px; margin-bottom: 6px; }
+  .gdrive-setup-sub { font-size: 14px; color: var(--label2); margin-bottom: 24px; line-height: 1.5; }
+  .gdrive-step { display: flex; gap: 14px; align-items: flex-start; margin-bottom: 18px; }
+  .gdrive-step-num {
+    width: 28px; height: 28px; border-radius: 50%;
+    background: var(--blue); color: white;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 13px; font-weight: 700; flex-shrink: 0; margin-top: 1px;
+  }
+  .gdrive-step-text { font-size: 14px; color: var(--label); line-height: 1.5; }
+  .gdrive-step-text strong { font-weight: 700; }
+  .gdrive-step-text code {
+    background: var(--fill2); padding: 1px 6px; border-radius: 5px;
+    font-family: 'SF Mono', 'Menlo', monospace; font-size: 12px;
+  }
+  .gdrive-input-row { display: flex; gap: 8px; margin-top: 20px; }
+  .gdrive-client-input {
+    flex: 1; border: none; border-radius: 10px;
+    background: var(--fill2); padding: 10px 14px;
+    font-family: inherit; font-size: 14px; color: var(--label);
+  }
+  .gdrive-client-input:focus { outline: 2px solid var(--blue); background: white; }
+  .btn-gdrive-connect {
+    background: var(--blue); color: white; border: none; border-radius: 10px;
+    padding: 10px 18px; font-family: inherit; font-size: 14px; font-weight: 700;
+    cursor: pointer; white-space: nowrap; transition: opacity 0.15s;
+  }
+  .btn-gdrive-connect:hover { opacity: 0.85; }
+  .btn-gdrive-skip { background: none; border: none; color: var(--label3); font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer; margin-top: 14px; display: block; text-align: center; width: 100%; }
+  .gdrive-error { color: var(--red); font-size: 13px; margin-top: 10px; font-weight: 500; display: none; }
+
 </style>
 </head>
 <body>
@@ -481,6 +556,10 @@
     <select class="property-selector" id="propertySelect" onchange="switchProperty(this.value)">
       <option value="0">📍 17071 SR-106, Belfair WA</option>
     </select>
+    <div class="sync-bar">
+      <div class="sync-status"><div class="sync-dot" id="syncDot"></div><span id="syncLabel">Not connected</span></div>
+      <button class="btn-sync" id="syncBtn" onclick="handleSyncBtn()">Connect Drive</button>
+    </div>
     <button class="btn-add-prop" onclick="openAddPropertyModal()">+ Add Property</button>
   </div>
 </header>
@@ -1637,6 +1716,223 @@ function deleteCalEvent() {
   renderCalendar();
 }
 
+
+// ============================================================
+// GOOGLE DRIVE SYNC
+// ============================================================
+const GDRIVE_FILE_NAME = 'homestead-manager.json';
+const GDRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
+const ALL_KEYS = ['hm_properties','hm_currentProp','hm_taxes','hm_providers','hm_docs','hm_plants','hm_calendar'];
+
+let gdriveReady = false;
+let gdriveFileId = null;
+let syncDebounceTimer = null;
+let tokenClient = null;
+
+function setSyncStatus(state, label) {
+  const dot = document.getElementById('syncDot');
+  const lbl = document.getElementById('syncLabel');
+  const btn = document.getElementById('syncBtn');
+  dot.className = 'sync-dot ' + state;
+  lbl.textContent = label;
+  if (state === 'synced' || state === 'syncing') {
+    btn.textContent = 'Synced ✓';
+    btn.className = 'btn-sync gdrive-connected';
+    btn.onclick = () => forceSyncNow();
+  } else if (state === 'connected') {
+    btn.textContent = 'Sync now';
+    btn.className = 'btn-sync gdrive-connected';
+    btn.onclick = () => forceSyncNow();
+  } else if (state === 'error') {
+    btn.textContent = 'Retry';
+    btn.className = 'btn-sync';
+    btn.onclick = () => handleSyncBtn();
+  } else {
+    btn.textContent = 'Connect Drive';
+    btn.className = 'btn-sync';
+    btn.onclick = () => handleSyncBtn();
+  }
+}
+
+function handleSyncBtn() {
+  const clientId = localStorage.getItem('hm_gdrive_client_id');
+  if (clientId) {
+    initGDrive(clientId);
+  } else {
+    document.getElementById('gdriveSetup').style.display = 'flex';
+  }
+}
+
+function closeGDriveSetup() {
+  document.getElementById('gdriveSetup').style.display = 'none';
+}
+
+function connectGDrive() {
+  const clientId = document.getElementById('gdriveClientId').value.trim();
+  if (!clientId) { showGDriveError('Please paste your Client ID.'); return; }
+  localStorage.setItem('hm_gdrive_client_id', clientId);
+  closeGDriveSetup();
+  initGDrive(clientId);
+}
+
+function showGDriveError(msg) {
+  const el = document.getElementById('gdriveError');
+  el.textContent = msg; el.style.display = 'block';
+}
+
+function initGDrive(clientId) {
+  setSyncStatus('syncing', 'Connecting…');
+  gapi.load('client', async () => {
+    try {
+      await gapi.client.init({
+        discoveryDocs: ['https://www.googleapis.com/discovery/v1/apis/drive/v3/rest'],
+      });
+      tokenClient = google.accounts.oauth2.initTokenClient({
+        client_id: clientId,
+        scope: GDRIVE_SCOPE,
+        callback: async (tokenResponse) => {
+          if (tokenResponse.error) {
+            setSyncStatus('error', 'Auth failed');
+            return;
+          }
+          gdriveReady = true;
+          setSyncStatus('connected', 'Connected');
+          await syncFromDrive();
+        },
+      });
+      tokenClient.requestAccessToken({ prompt: '' });
+    } catch(e) {
+      console.error('GDrive init error:', e);
+      setSyncStatus('error', 'Error — retry');
+    }
+  });
+}
+
+// Load google identity services
+function loadGIS() {
+  return new Promise((resolve) => {
+    if (window.google?.accounts?.oauth2) { resolve(); return; }
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client';
+    s.onload = resolve;
+    document.head.appendChild(s);
+  });
+}
+
+async function syncFromDrive() {
+  if (!gdriveReady) return;
+  setSyncStatus('syncing', 'Syncing…');
+  try {
+    // Find the file in appDataFolder
+    const listRes = await gapi.client.drive.files.list({
+      spaces: 'appDataFolder',
+      fields: 'files(id,name,modifiedTime)',
+      q: `name='${GDRIVE_FILE_NAME}'`,
+    });
+    const files = listRes.result.files;
+    if (files && files.length > 0) {
+      gdriveFileId = files[0].id;
+      // Download content
+      const getRes = await gapi.client.drive.files.get({
+        fileId: gdriveFileId,
+        alt: 'media',
+      });
+      const data = typeof getRes.result === 'string' ? JSON.parse(getRes.result) : getRes.result;
+      // Merge into localStorage — Drive wins if both exist
+      let changed = false;
+      ALL_KEYS.forEach(k => {
+        if (data[k] !== undefined && data[k] !== null) {
+          const current = localStorage.getItem(k);
+          const incoming = JSON.stringify(data[k]);
+          if (current !== incoming) {
+            localStorage.setItem(k, incoming);
+            changed = true;
+          }
+        }
+      });
+      setSyncStatus('synced', 'Synced');
+      if (changed) {
+        populatePropertySelector();
+        const activePage = document.querySelector('.page.active');
+        if (activePage) renderPage(activePage.id.replace('page-', ''));
+      }
+    } else {
+      // No file yet — push local data up
+      await pushToDrive();
+    }
+  } catch(e) {
+    console.error('Sync from Drive error:', e);
+    setSyncStatus('error', 'Sync failed');
+  }
+}
+
+async function pushToDrive() {
+  if (!gdriveReady) return;
+  setSyncStatus('syncing', 'Saving…');
+  try {
+    const data = {};
+    ALL_KEYS.forEach(k => {
+      const v = localStorage.getItem(k);
+      if (v) data[k] = JSON.parse(v);
+    });
+    const blob = JSON.stringify(data, null, 2);
+    if (gdriveFileId) {
+      // Update existing
+      await gapi.client.request({
+        path: `/upload/drive/v3/files/${gdriveFileId}`,
+        method: 'PATCH',
+        params: { uploadType: 'media' },
+        headers: { 'Content-Type': 'application/json' },
+        body: blob,
+      });
+    } else {
+      // Create new in appDataFolder
+      const meta = { name: GDRIVE_FILE_NAME, parents: ['appDataFolder'] };
+      const boundary = 'homestead_boundary';
+      const body = `--${boundary}\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(meta)}\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n${blob}\r\n--${boundary}--`;
+      const res = await gapi.client.request({
+        path: '/upload/drive/v3/files',
+        method: 'POST',
+        params: { uploadType: 'multipart' },
+        headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+        body: body,
+      });
+      gdriveFileId = res.result.id;
+    }
+    setSyncStatus('synced', 'Synced');
+  } catch(e) {
+    console.error('Push to Drive error:', e);
+    setSyncStatus('error', 'Save failed');
+  }
+}
+
+function scheduleDriveSync() {
+  if (!gdriveReady) return;
+  clearTimeout(syncDebounceTimer);
+  setSyncStatus('syncing', 'Saving…');
+  syncDebounceTimer = setTimeout(() => pushToDrive(), 1500);
+}
+
+function forceSyncNow() {
+  if (!gdriveReady) { handleSyncBtn(); return; }
+  syncFromDrive();
+}
+
+// Patch save() to trigger Drive sync on every write
+const _originalSave = save;
+function save(key, val) {
+  _originalSave(key, val);
+  scheduleDriveSync();
+}
+
+// Auto-reconnect on load if client ID is stored
+async function autoReconnectGDrive() {
+  const clientId = localStorage.getItem('hm_gdrive_client_id');
+  if (!clientId) return;
+  await loadGIS();
+  initGDrive(clientId);
+}
+
 // ============================================================
 // MODALS
 // ============================================================
@@ -1659,9 +1955,42 @@ document.addEventListener('DOMContentLoaded', () => {
   fetchWeather();
   fetchTides();
 
+  autoReconnectGDrive();
+
   // Date
   document.getElementById('dashDate').textContent = new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric',year:'numeric'});
 });
 </script>
+
+<!-- GOOGLE DRIVE SETUP MODAL -->
+<div class="gdrive-setup" id="gdriveSetup" style="display:none;">
+  <div class="gdrive-setup-card">
+    <div class="gdrive-setup-title">Connect Google Drive</div>
+    <div class="gdrive-setup-sub">Your data will sync to a file called <strong>homestead-manager.json</strong> in your Google Drive. Works across all your devices automatically.</div>
+    <div class="gdrive-step">
+      <div class="gdrive-step-num">1</div>
+      <div class="gdrive-step-text">Go to <strong><a href="https://console.cloud.google.com" target="_blank" style="color:var(--blue)">console.cloud.google.com</a></strong> and create a new project (or select an existing one).</div>
+    </div>
+    <div class="gdrive-step">
+      <div class="gdrive-step-num">2</div>
+      <div class="gdrive-step-text">Go to <strong>APIs & Services → Library</strong>, search for <strong>Google Drive API</strong>, and click <strong>Enable</strong>.</div>
+    </div>
+    <div class="gdrive-step">
+      <div class="gdrive-step-num">3</div>
+      <div class="gdrive-step-text">Go to <strong>APIs & Services → Credentials → Create Credentials → OAuth 2.0 Client ID</strong>. Choose <strong>Web application</strong>. Under <strong>Authorized JavaScript origins</strong> add your app's URL (e.g. <code>https://yourname.github.io</code>). Copy the <strong>Client ID</strong>.</div>
+    </div>
+    <div class="gdrive-step">
+      <div class="gdrive-step-num">4</div>
+      <div class="gdrive-step-text">Also go to <strong>OAuth consent screen</strong>, set it to <strong>External</strong>, add your email as a test user, and add the scope <code>drive.appdata</code>.</div>
+    </div>
+    <div class="gdrive-input-row">
+      <input class="gdrive-client-input" id="gdriveClientId" placeholder="Paste your OAuth Client ID here…"/>
+      <button class="btn-gdrive-connect" onclick="connectGDrive()">Connect</button>
+    </div>
+    <div class="gdrive-error" id="gdriveError"></div>
+    <button class="btn-gdrive-skip" onclick="closeGDriveSetup()">Skip for now — use local storage only</button>
+  </div>
+</div>
+
 </body>
 </html>
